@@ -47,6 +47,7 @@ logger = logging.getLogger("fund-proxy")
 # ======================== 数据缓存 ========================
 _sectors_cache = {"data": None, "ts": 0}
 _funds_quote_cache = {}  # {code: {data, ts}}
+_START_TIME = time.time()
 
 # ======================== 板块数据：AKShare ========================
 
@@ -269,14 +270,36 @@ def batch_fetch_funds(codes):
 app = Flask(__name__)
 
 
+# ── 安装日志 ──
+_install_log = []
+
+try:
+    import akshare as ak
+    _install_log.append("akshare: OK")
+except ImportError as e:
+    _install_log.append(f"akshare: FAILED ({e})")
+
+try:
+    import urllib.request
+    _install_log.append("urllib: OK")
+except ImportError as e:
+    _install_log.append(f"urllib: FAILED ({e})")
+
 # ── 健康检查 ──
 @app.route("/health")
 def health():
-    ak_available = _sectors_cache["data"] is not None
+    akshare_ok = "akshare" in globals() or "akshare" in dir()
+    try:
+        import akshare
+        akshare_ok = True
+    except ImportError:
+        akshare_ok = False
     return jsonify({
         "status": "ok",
-        "service": "fund-proxy (AKShare + DailyFund)",
-        "akshare_available": ak_available,
+        "service": "fund-proxy",
+        "akshare_installed": akshare_ok,
+        "install_log": _install_log,
+        "python_modules": [m.split(":")[0] for m in _install_log],
     })
 
 
@@ -347,6 +370,100 @@ def funds_history(code):
     return jsonify({"error": "获取历史净值失败"}), 502
 
 
+# ── 基金批量历史净值 ──
+@app.route("/funds/history/batch")
+def funds_history_batch():
+    """
+    批量获取基金历史净值（用于首页 sparkline/AI分析）。
+    用法: GET /funds/history/batch?codes=161725,000311&days=14
+    """
+    codes_str = request.args.get("codes", "")
+    if not codes_str:
+        return jsonify({"error": "请提供 codes 参数"}), 400
+
+    codes = [c.strip() for c in codes_str.split(",") if c.strip()]
+    if len(codes) > 20:
+        return jsonify({"error": "单次最多查询20只基金"}), 400
+
+    days_str = request.args.get("days", "14")
+    try:
+        days = min(int(days_str), 365)
+    except ValueError:
+        days = 14
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {pool.submit(_fetch_fund_history, code, days): code for code in codes}
+        for future in as_completed(futures, timeout=30):
+            code = futures[future]
+            try:
+                data = future.result(timeout=10)
+                if data:
+                    results[code] = data
+            except Exception as e:
+                logger.warning(f"批量历史净值 {code} 失败: {e}")
+
+    return jsonify(results)
+
+
+# ── 大盘指数（新浪代理） ──
+@app.route("/indices")
+def indices_endpoint():
+    """
+    获取大盘指数行情（通过 Render 服务器代理新浪接口，避免客户端CORS问题）。
+    返回: [{code, name, value, change, changeAmount}, ...]
+    """
+    import urllib.request
+    import re
+
+    INDEX_CONFIG = {
+        "sh000001": "上证指数",
+        "sz399001": "深证成指",
+        "sz399006": "创业板指",
+        "sh000300": "沪深300",
+    }
+
+    codes = ",".join(INDEX_CONFIG.keys())
+    url = f"https://hq.sinajs.cn/list={codes}"
+
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://finance.sina.com.cn/",
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            text = resp.read().decode("gb2312", errors="replace")
+
+        results = []
+        for code, name in INDEX_CONFIG.items():
+            prefix = f'var hq_str_{code}="'
+            start = text.find(prefix)
+            if start == -1:
+                continue
+            end = text.find('"', start + len(prefix))
+            if end == -1:
+                continue
+            line = text[start + len(prefix):end]
+            parts = line.split(",")
+
+            value = float(parts[1]) if len(parts) > 1 and parts[1] else 0
+            change_amt = float(parts[2]) if len(parts) > 2 and parts[2] else 0
+            change_pct = float(parts[3]) if len(parts) > 3 and parts[3] else 0
+
+            results.append({
+                "code": code,
+                "name": name,
+                "value": value,
+                "change": round(change_pct, 2),
+                "changeAmount": change_amt,
+            })
+
+        return jsonify(results)
+    except Exception as e:
+        logger.warning(f"指数数据获取失败: {e}")
+        return jsonify([]), 502
+
+
 # ======================== 错误处理 ========================
 
 @app.errorhandler(404)
@@ -371,12 +488,14 @@ if __name__ == "__main__":
     logger.info(f"  监听: http://0.0.0.0:{PORT}")
     logger.info("")
     logger.info("  接口:")
-    logger.info(f"    GET /health                          — 健康检查")
-    logger.info(f"    GET /sectors                         — 行业板块行情（AKShare）")
-    logger.info(f"    GET /sectors?force=mock              — 强制模拟板块数据")
-    logger.info(f"    GET /sectors/list                    — 板块代码列表")
-    logger.info(f"    GET /funds/quote?codes=161725,000311 — 批量基金估值")
-    logger.info(f"    GET /funds/history/<code>?days=30    — 历史净值")
+    logger.info(f"    GET /health                              — 健康检查")
+    logger.info(f"    GET /indices                             — ★大盘指数（新浪代理）")
+    logger.info(f"    GET /sectors                             — ★行业板块行情（AKShare 真实数据）")
+    logger.info(f"    GET /sectors?force=mock                  — 强制模拟板块数据")
+    logger.info(f"    GET /sectors/list                        — 板块代码列表")
+    logger.info(f"    GET /funds/quote?codes=161725,000311     — ★批量基金估值（天天基金）")
+    logger.info(f"    GET /funds/history/<code>?days=30        — 单只基金历史净值")
+    logger.info(f"    GET /funds/history/batch?codes=...&days= — ★批量基金历史净值")
     logger.info("=" * 50)
 
     app.run(host="0.0.0.0", port=PORT, debug=True)
